@@ -1,0 +1,7 @@
+name: chat-guard
+label: Chat Guard
+version: "0.2.0"
+manifest_version: 2
+description: "PIN-lock sensitive chats in the UI and vault them at rest (AES-256-GCM) with plaintext scrubbing."
+python_dependencies:
+  - "cryptography>=42,<51"
