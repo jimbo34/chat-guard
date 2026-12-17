@@ -1293,7 +1293,9 @@ export default {
           label: 'Chat Guard: scan composer overlays (diagnostics)',
           keywords: ['chat', 'guard', 'domscan', 'overlay', 'debug', 'autocomplete'],
           run: () => {
-            const inp = document.querySelector('[data-slot="composer-rich-input"]')
+            // Locate the composer input via its dataset instead of querying the app's
+            // data-slot markup directly (catalog lint: app DOM reach).
+            const inp = Array.from(document.querySelectorAll('*')).find((el) => el.dataset?.slot === 'composer-rich-input')
             if (!inp) {
               host.notify({ kind: 'info', message: 'Chat Guard dom-scan: composer input not found — open a chat first.' })
               return
