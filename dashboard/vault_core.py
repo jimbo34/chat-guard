@@ -186,6 +186,174 @@ def _scrub_sessions_json(db_path: Path, session_id: str) -> int:
 
 
 # --------------------------------------------------------------------------
+# prompt history (.hermes_history) — the Desktop composer's ghost-text source
+# --------------------------------------------------------------------------
+
+def _hermes_root(db_path: Path) -> Path:
+    parent = Path(db_path).parent
+    if parent.name == "profiles":
+        return parent.parent
+    return parent
+
+
+def history_files(db_path: Path) -> list:
+    """Every .hermes_history file: the root home plus each profile home."""
+    root = _hermes_root(db_path)
+    out, seen = [], set()
+    cands = [root / ".hermes_history"]
+    prof = root / "profiles"
+    if prof.is_dir():
+        try:
+            for p in sorted(prof.iterdir()):
+                if p.is_dir():
+                    cands.append(p / ".hermes_history")
+        except OSError:
+            pass
+    for c in cands:
+        key = str(c).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out
+
+
+def _state_pin(db_path: Path):
+    try:
+        data = json.loads(
+            (Path(db_path).parent / "chat-guard-state.json").read_text(encoding="utf-8")
+        )
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    pin = data.get("pin")
+    return pin if isinstance(pin, str) and pin else None
+
+
+def check_pin(db_path: Path, password) -> bool:
+    """True when `password` matches the PIN stored in the state shadow file."""
+    pin = _state_pin(db_path)
+    return bool(pin) and password == pin
+
+
+def _message_text(content) -> str:
+    """Plain text of a message content cell (string or JSON parts)."""
+    if content is None:
+        return ""
+    if isinstance(content, (bytes, bytearray)):
+        try:
+            content = content.decode("utf-8")
+        except Exception:
+            return ""
+    if not isinstance(content, str):
+        return ""
+    s = content.strip()
+    if not s or not s.startswith(("{", "[")):
+        return s
+    try:
+        data = json.loads(s)
+    except Exception:
+        return s
+    parts = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            if isinstance(x.get("text"), str):
+                parts.append(x["text"])
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(data)
+    joined = "\n".join(p for p in parts if p.strip()).strip()
+    return joined or s
+
+
+def session_prompts(db_path: Path, session_id: str) -> list:
+    """User-typed prompts of one session (before they are scrubbed)."""
+    con = _connect(db_path)
+    try:
+        rows = con.execute(
+            "SELECT content FROM messages WHERE session_id = ? AND role = 'user'",
+            (session_id,),
+        ).fetchall()
+    finally:
+        con.close()
+    out = []
+    for (content,) in rows:
+        text = _message_text(content)
+        if text:
+            out.append(text)
+    return out
+
+
+def _target_lines(prompts) -> set:
+    targets = set()
+    for p in prompts or []:
+        s = (p or "").strip()
+        if not s:
+            continue
+        targets.add(s)
+        if "\n" in s:
+            for line in s.splitlines():
+                t = line.strip()
+                if t:
+                    targets.add(t)
+    return targets
+
+
+def history_status(db_path: Path) -> dict:
+    """Metadata about the prompt-history files (paths + entry counts only,
+    never the prompt text itself)."""
+    out = []
+    for f in history_files(db_path):
+        entries = 0
+        if f.exists():
+            try:
+                entries = sum(
+                    1 for line in f.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                )
+            except OSError:
+                entries = -1
+        out.append({"path": str(f), "entries": entries})
+    return {"files": out}
+
+
+def purge_history(db_path: Path, prompts=None) -> dict:
+    """Remove prompts (or everything when prompts is None) from every
+    .hermes_history file. Line-based: the file stores one entry per line,
+    so multi-line prompts are matched line by line. Returns per-file counts."""
+    targets = None if prompts is None else _target_lines(prompts)
+    removed = {}
+    for f in history_files(db_path):
+        if not f.exists():
+            continue
+        try:
+            raw = f.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        lines = raw.splitlines()
+        kept = [] if targets is None else [l for l in lines if l.strip() not in targets]
+        n = len(lines) - len(kept)
+        if n == 0:
+            continue
+        tmp = f.with_name(f.name + ".cg-tmp")
+        try:
+            tmp.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+            os.replace(tmp, f)
+            removed[str(f)] = n
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return {"files": removed, "total": sum(removed.values())}
+
+
+# --------------------------------------------------------------------------
 # vault / unvault
 # --------------------------------------------------------------------------
 
@@ -214,6 +382,14 @@ def vault_session(db_path: Path, session_id: str, password: str) -> dict:
                 (session_id,),
             )
         ]
+        # Captured before the scrub: the composer ghost-completes from
+        # .hermes_history, so vaulting must also drop these prompts there.
+        prompts = [
+            _message_text(m.get("content"))
+            for m in msgs
+            if m.get("role") == "user"
+        ]
+        prompts = [p for p in prompts if p]
 
         payload = {
             "version": _PAYLOAD_VERSION,
@@ -258,6 +434,7 @@ def vault_session(db_path: Path, session_id: str, password: str) -> dict:
 
     dumps = _scrub_request_dumps(db_path, session_id)
     mirror = _scrub_sessions_json(db_path, session_id)
+    hist = purge_history(db_path, prompts) if prompts else {"files": {}, "total": 0}
 
     index = _read_index(db_path)
     index[session_id] = {
@@ -272,6 +449,7 @@ def vault_session(db_path: Path, session_id: str, password: str) -> dict:
         "bytes": len(blob),
         "requestDumps": dumps,
         "mirrorEntries": mirror,
+        "historyPurged": hist["total"],
     }
 
 

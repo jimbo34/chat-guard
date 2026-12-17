@@ -125,6 +125,44 @@ async def post_verify(request: Request) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Prompt history (.hermes_history) — the Desktop composer's ghost-text source.
+# Purge is PIN-gated: the password must match the PIN in the state shadow.
+# ---------------------------------------------------------------------------
+
+@router.get("/history")
+async def get_history() -> dict:
+    db = _db_path()
+    return await run_in_threadpool(_core.history_status, db)
+
+
+@router.post("/history/purge")
+async def post_history_purge(request: Request) -> dict:
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="object required")
+    password = body.get("password")
+    session_id = body.get("sessionId")
+    db = _db_path()
+    if not _core.check_pin(db, password):
+        raise HTTPException(
+            status_code=401,
+            detail="a matching PIN is required to purge prompt history",
+        )
+    if session_id is None:
+        result = await run_in_threadpool(_core.purge_history, db, None)
+    else:
+        if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
+            raise HTTPException(status_code=400, detail="sessionId missing or invalid")
+        prompts = await run_in_threadpool(_core.session_prompts, db, session_id)
+        if not prompts:
+            result = {"files": {}, "total": 0, "prompts": 0}
+        else:
+            result = await run_in_threadpool(_core.purge_history, db, prompts)
+            result["prompts"] = len(prompts)
+    return {"ok": True, **result}
+
+
+# ---------------------------------------------------------------------------
 # State shadow — file-backed persistence for the desktop plugin's lock/PIN
 # state. The desktop half treats this file as the source of truth when it
 # exists (its localStorage writes may be lost on restart), and reconciles

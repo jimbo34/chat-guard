@@ -471,7 +471,7 @@ async function vaultStored(stored) {
     haptic('tap')
     host.notify({
       kind: 'info',
-      message: `Chat Guard: vaulted — ${res.messages} messages encrypted, plaintext scrubbed.`,
+      message: `Chat Guard: vaulted — ${res.messages} messages encrypted, plaintext scrubbed${res.historyPurged ? `, ${res.historyPurged} history prompt(s) purged` : ''}.`,
     })
   } catch (e) {
     host.notify({ kind: 'error', message: `Chat Guard: vault failed — ${e?.message ?? e}` })
@@ -528,6 +528,61 @@ async function unvaultCurrent() {
     return
   }
   await unvaultStored(stored)
+}
+
+/* ---------- prompt-history purge -------------------------------------------
+ * The Desktop composer ghost-completes your typing from <home>/.hermes_history
+ * (shared with CLI/TUI), across every chat of the profile — including locked
+ * ones. Purge removes those plaintext prompts. Management action: PIN-gated
+ * like unvault (verify in the 🔒 menu first when a PIN is set). */
+let purgeArmedUntil = 0
+async function purgeHistory(stored) {
+  const pin = getPin()
+  if (!pin) {
+    host.notify({ kind: 'info', message: 'Chat Guard: no PIN set — cannot purge prompt history.' })
+    return
+  }
+  if (!menuUnlocked) {
+    menuOpenSignal += 1
+    bump()
+    host.notify({
+      kind: 'info',
+      message: 'Chat Guard: verify your PIN in the 🔒 menu, then purge again.',
+    })
+    return
+  }
+  // Two-step confirm for the full wipe: first run arms, second run within
+  // 15 s executes. Per-chat purge runs immediately.
+  if (!stored && Date.now() > purgeArmedUntil) {
+    purgeArmedUntil = Date.now() + 15000
+    host.notify({
+      kind: 'info',
+      message: 'Chat Guard: run “Purge prompt history” again within 15 s to confirm — this erases ALL saved prompt suggestions (all chats).',
+    })
+    return
+  }
+  purgeArmedUntil = 0
+  try {
+    const body = stored ? { password: pin, sessionId: stored } : { password: pin }
+    const res = await api('/history/purge', { method: 'POST', body })
+    bump()
+    haptic('tap')
+    const total = res?.total ?? 0
+    const files = Object.keys(res?.files ?? {}).length
+    host.notify({
+      kind: 'info',
+      message: stored
+        ? `Chat Guard: purged ${total} prompt(s) of this chat from history (${files} file(s) touched).`
+        : `Chat Guard: prompt history purged — ${total} entr(ies) removed from ${files} file(s). Ghost suggestions stay off until new prompts rebuild the history.`,
+    })
+  } catch (e) {
+    host.notify({ kind: 'error', message: `Chat Guard: history purge failed — ${e?.message ?? e}` })
+  }
+}
+
+function purgeHistoryCurrent() {
+  const stored = host.state.focusedStoredSessionId.get()
+  purgeHistory(stored || null)
 }
 
 /* Hide hidden rows and blur locked ones. Runs on a debounce from the
@@ -905,6 +960,10 @@ function GuardMenu({ onClose, anchor }) {
                   jsx(Button, { onClick: showAllHidden, children: 'Show all' }),
                 ] })
               : null,
+            jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }, children: [
+              jsx('span', { style: { ...labelStyle }, children: 'Prompt history (ghost text)' }),
+              jsx(Button, { onClick: () => { purgeHistory(null); onClose() }, children: 'Purge' }),
+            ] }),
             jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, children: [
               jsx('div', { style: labelStyle, children: 'Change PIN' }),
               jsxs('div', { style: rowStyle, children: [
@@ -1047,6 +1106,10 @@ function RowCtxMenu({ pos, onClose }) {
         hideStored(storedId)
         onClose()
       }),
+      item('🧹  Purge this chat’s prompts from history', () => {
+        purgeHistory(storedId)
+        onClose()
+      }),
       hasPin
         ? null
         : jsx('div', {
@@ -1174,6 +1237,26 @@ export default {
         data: { id: 'chat-guard.unvault', label: 'Unvault current chat', keywords: ['chat', 'guard', 'unvault', 'decrypt', 'restore'], run: unvaultCurrent },
       },
       {
+        id: 'purge-history',
+        area: PALETTE_AREA,
+        data: {
+          id: 'chat-guard.purge-history',
+          label: 'Chat Guard: purge prompt history (ghost-text source, ALL chats)',
+          keywords: ['chat', 'guard', 'purge', 'history', 'ghost', 'autocomplete', 'suggestions'],
+          run: () => purgeHistory(null),
+        },
+      },
+      {
+        id: 'purge-chat-history',
+        area: PALETTE_AREA,
+        data: {
+          id: 'chat-guard.purge-chat-history',
+          label: 'Chat Guard: purge THIS chat’s prompts from history',
+          keywords: ['chat', 'guard', 'purge', 'history', 'ghost', 'this'],
+          run: purgeHistoryCurrent,
+        },
+      },
+      {
         id: 'self-test',
         area: PALETTE_AREA,
         data: {
@@ -1186,6 +1269,53 @@ export default {
             host.notify({
               kind: 'info',
               message: `Chat Guard self-test: ${portalRows} session row(s) in sidebar, resolved ${rows.length} [${rows.join(', ')}], backend ${hasBackend() ? 'online' : 'OFFLINE'}, file persistence ${storageOk ? 'OK' : 'OFF'}.`,
+            })
+            if (hasBackend()) {
+              api('/history')
+                .then((h) => {
+                  const files = h?.files ?? []
+                  const total = files.reduce((a, f) => a + Math.max(0, f.entries), 0)
+                  host.notify({
+                    kind: 'info',
+                    message: `Chat Guard history: ${total} prompt entr(ies) across ${files.length} .hermes_history file(s) — purge via “purge prompt history”.`,
+                  })
+                })
+                .catch(() => {})
+            }
+          },
+        },
+      },
+      {
+        id: 'dom-scan',
+        area: PALETTE_AREA,
+        data: {
+          id: 'chat-guard.domscan',
+          label: 'Chat Guard: scan composer overlays (diagnostics)',
+          keywords: ['chat', 'guard', 'domscan', 'overlay', 'debug', 'autocomplete'],
+          run: () => {
+            const inp = document.querySelector('[data-slot="composer-rich-input"]')
+            if (!inp) {
+              host.notify({ kind: 'info', message: 'Chat Guard dom-scan: composer input not found — open a chat first.' })
+              return
+            }
+            const r = inp.getBoundingClientRect()
+            const hits = []
+            for (const e of document.querySelectorAll('*')) {
+              if (e === inp || inp.contains(e) || e.contains(inp)) continue
+              const b = e.getBoundingClientRect()
+              if (b.width <= 0 || b.height <= 0) continue
+              if (b.top >= r.bottom + 40 || b.bottom <= r.top - 40) continue
+              if (b.left >= r.right || b.right <= r.left) continue
+              const cs = getComputedStyle(e)
+              const txt = (e.textContent || '').trim().slice(0, 40)
+              hits.push(`${e.tagName}.${String(e.className).slice(0, 30)} pe=${cs.pointerEvents} txt="${txt}"`)
+            }
+            console.info('[chat-guard] composer overlay scan:', hits)
+            host.notify({
+              kind: 'info',
+              message: hits.length
+                ? `Chat Guard dom-scan: ${hits.length} element(s) over the composer — see DevTools console (Ctrl+Shift+I) for details.`
+                : 'Chat Guard dom-scan: NO app element overlaps the composer — grey text is drawn outside the app (Windows/IME).',
             })
           },
         },
