@@ -196,7 +196,10 @@ function toggleLockCurrent() {
     host.notify({ kind: 'info', message: 'Chat Guard: no focused chat.' })
     return
   }
-  if (getLockedRuntime().includes(sid)) unlockCurrent()
+  // Cover-unlock leaves the chat in lockedRuntime but adds it to unlockedNow;
+  // without the unlockedNow check the toggle dead-ends on "enter your PIN on
+  // the cover" for a chat whose cover is already dismissed.
+  if (getLockedRuntime().includes(sid) && !unlockedNow.has(sid)) unlockCurrent()
   else lockCurrent()
 }
 
