@@ -7,7 +7,6 @@ it with ctx.rest('/vault', ...).
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import re
 import sys
@@ -124,121 +123,6 @@ async def post_verify(request: Request) -> dict:
     return {"ok": ok}
 
 
-# ---------------------------------------------------------------------------
-# Prompt history (.hermes_history) — the Desktop composer's ghost-text source.
-# Purge is PIN-gated: the password must match the PIN in the state shadow.
-# ---------------------------------------------------------------------------
-
-@router.get("/history")
-async def get_history() -> dict:
-    db = _db_path()
-    return await run_in_threadpool(_core.history_status, db)
-
-
-@router.post("/history/purge")
-async def post_history_purge(request: Request) -> dict:
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="object required")
-    password = body.get("password")
-    session_id = body.get("sessionId")
-    db = _db_path()
-    if not _core.check_pin(db, password):
-        raise HTTPException(
-            status_code=401,
-            detail="a matching PIN is required to purge prompt history",
-        )
-    if session_id is None:
-        result = await run_in_threadpool(_core.purge_history, db, None)
-    else:
-        if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
-            raise HTTPException(status_code=400, detail="sessionId missing or invalid")
-        prompts = await run_in_threadpool(_core.session_prompts, db, session_id)
-        if not prompts:
-            result = {"files": {}, "total": 0, "prompts": 0}
-        else:
-            result = await run_in_threadpool(_core.purge_history, db, prompts)
-            result["prompts"] = len(prompts)
-    return {"ok": True, **result}
-
-
-# ---------------------------------------------------------------------------
-# State shadow — file-backed persistence for the desktop plugin's lock/PIN
-# state. The desktop half treats this file as the source of truth when it
-# exists (its localStorage writes may be lost on restart), and reconciles
-# from it on plugin load.
-# ---------------------------------------------------------------------------
-
-_STATE_LIST_KEYS = ("lockedRuntime", "lockedStored")
-
-
-def _filter_state(data: dict) -> dict:
-    """Keep only well-formed Chat Guard state fields (used on read and write)."""
-    out: dict = {}
-    if isinstance(data.get("pin"), str) and data["pin"]:
-        out["pin"] = data["pin"][:256]
-    for key in _STATE_LIST_KEYS:
-        value = data.get(key)
-        if isinstance(value, list):
-            out[key] = [x for x in value if isinstance(x, str)][:500]
-    value = data.get("hiddenTitles")
-    if isinstance(value, list):
-        items = []
-        for item in value[:200]:
-            if (
-                isinstance(item, dict)
-                and isinstance(item.get("id"), str)
-                and isinstance(item.get("titles"), list)
-            ):
-                items.append(
-                    {
-                        "id": item["id"][:128],
-                        "titles": [
-                            str(t) for t in item["titles"] if isinstance(t, str)
-                        ][:50],
-                    }
-                )
-        out["hiddenTitles"] = items
-    return out
-
-
-def _state_path(db: Path) -> Path:
-    return db.parent / "chat-guard-state.json"
-
-
-def _read_state(db: Path) -> dict:
-    path = _state_path(db)
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return _filter_state(data)
-
-
-def _write_state(db: Path, state: dict) -> None:
-    path = _state_path(db)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-@router.get("/state")
-async def get_state() -> dict:
-    db = _db_path()
-    return await run_in_threadpool(_read_state, db)
-
-
-@router.post("/state")
-async def post_state(request: Request) -> dict:
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="state object required")
-    db = _db_path()
-    clean = _filter_state(body)
-    await run_in_threadpool(_write_state, db, clean)
-    return {"ok": True}
+# State persistence for the desktop half is the SDK's own plugin-scoped
+# storage (ctx.storage, keys under `hermes.plugin.chat-guard.`); the backend
+# keeps no state of its own.
