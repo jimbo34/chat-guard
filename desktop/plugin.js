@@ -1,5 +1,5 @@
 /**
- * Chat Guard — lock and vault personal chats in the Hermes desktop app.
+ * Chat Guard — PIN-lock personal chats in the Hermes desktop app.
  *
  * How it works (the intended flow):
  *   1. Set a PIN once:  🔒 chip → "Set PIN"   (or type one on a locked
@@ -11,27 +11,25 @@
  *   3. Manage:          unlocking, "Unlock all" and changing the PIN all
  *      require verifying the PIN in the 🔒 menu for the current window
  *      session. There is no bypass via ⌘K.
- *   4. Vault (optional): ⌘K → "Vault current chat" encrypts the chat's
- *      history (AES-256-GCM, key = scrypt of the PIN) via the Python
- *      backend and scrubs the plaintext rows from the session store.
- *      "Unvault" restores it.
  *
  * Surfaces: this plugin touches the app only through the plugin SDK —
  *   the chat overlay area (the PIN cover), the session row trailing slot
  *   (the lock glyph), the ⌘K palette, keybinds and the status bar. It does
  *   not read or restyle the app's DOM.
  *
- * Persistence: state (pin, lockedRuntime[], lockedStored[]) is written to
- *   ctx.storage, the SDK's plugin-scoped persistence (keys live under
- *   `hermes.plugin.chat-guard.`). An in-memory mirror is the authoritative
+ * Persistence: state (pinHash, lockedRuntime[], lockedStored[]) is written
+ *   to ctx.storage, the SDK's plugin-scoped persistence (keys live under
+ *   `hermes.plugin.chat-guard.`). The PIN itself is never stored — only a
+ *   salted SHA-256 hash of it. An in-memory mirror is the authoritative
  *   state for the window session; every change updates the mirror first.
  *
  * Module state (unlockedNow, menuUnlocked) resets on every plugin load —
  * intentional: restart = re-lock + re-verify.
  *
- * NOTE: a desktop plugin is not sandboxed — it runs with the app's authority.
- * The PIN is a shoulder-surfing lock, not encryption: storage on disk is
- * readable by the same Windows user. The Vault is the only real encryption.
+ * NOTE: the PIN only covers the chat on screen. It does NOT protect the
+ * saved history: chat contents remain plaintext in Hermes' session store,
+ * readable by anyone who can read those files. This is a UI lock, not
+ * encryption. There is no vault — see README for the disclosure.
  */
 import {
   CHAT_OVERLAY_AREA,
@@ -69,20 +67,30 @@ function useGuardVersion() {
  * is the authoritative state for the window session: every change updates
  * the mirror first, then ctx.storage. */
 const store = () => ctxRef.storage
-const PERSIST_KEYS = ['pin', 'lockedRuntime', 'lockedStored']
+const PERSIST_KEYS = ['pinHash', 'lockedRuntime', 'lockedStored']
 
-const mem = { pin: null, lockedRuntime: [], lockedStored: [] }
+const mem = { pinHash: null, lockedRuntime: [], lockedStored: [] }
 let memReady = false
+/* Plaintext PIN left by pre-hash versions, held in memory only until it
+ * can be re-stored as a hash. Never written back to storage. */
+let legacyPin = null
 
-const getPin = () => (memReady ? mem.pin : store().get('pin', null))
+const getPinHash = () => (memReady ? mem.pinHash : store().get('pinHash', null))
+const hasPin = () => !!getPinHash() || !!legacyPin
 const getLockedRuntime = () => (memReady ? mem.lockedRuntime : store().get('lockedRuntime', []))
 const getLockedStored = () => (memReady ? mem.lockedStored : store().get('lockedStored', []))
 
 function initMemFromStorage() {
-  mem.pin = store().get('pin', null)
+  mem.pinHash = store().get('pinHash', null)
   mem.lockedRuntime = store().get('lockedRuntime', [])
   mem.lockedStored = store().get('lockedStored', [])
   memReady = true
+  // Migrate a plaintext PIN stored by older versions: keep it in memory
+  // only, and re-store it as a salted hash (see migrateLegacyPin).
+  const old = store().get('pin', null)
+  if (typeof old === 'string' && old && !isPinHashRecord(mem.pinHash)) {
+    legacyPin = old
+  }
 }
 
 function saveKey(key, value) {
@@ -95,36 +103,90 @@ function saveKey(key, value) {
   bump()
 }
 
+/* ---------- PIN hashing ----------------------------------------------------
+ * Only a salted SHA-256 hash of the PIN is ever persisted, under the
+ * `pinHash` key: { v: 1, salt, hash } (hex). Verification recomputes the
+ * hash with the stored salt. crypto.subtle is async, so set/verify are
+ * async too. If Web Crypto is unavailable, refuse rather than fall back
+ * to storing the PIN in readable form. */
+const bytesToHex = (bytes) =>
+  [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('')
+const hexToBytes = (hex) => {
+  const out = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+  return out
+}
+const isPinHashRecord = (r) =>
+  !!r && typeof r === 'object' && r.v === 1 &&
+  typeof r.salt === 'string' && typeof r.hash === 'string' &&
+  /^[0-9a-f]+$/.test(r.salt) && /^[0-9a-f]{64}$/.test(r.hash)
+
+async function hashPin(pin, saltHex) {
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle) throw new Error('Web Crypto unavailable — PIN not stored')
+  const salt = saltHex ? hexToBytes(saltHex) : crypto.getRandomValues(new Uint8Array(16))
+  const pinBytes = new TextEncoder().encode(pin)
+  const data = new Uint8Array(salt.length + pinBytes.length)
+  data.set(salt, 0)
+  data.set(pinBytes, salt.length)
+  const digest = await subtle.digest('SHA-256', data)
+  return { v: 1, salt: bytesToHex(salt), hash: bytesToHex(digest) }
+}
+
+async function setPinHash(pin) {
+  const record = await hashPin(pin)
+  legacyPin = null
+  saveKey('pinHash', record)
+}
+
+async function verifyPin(entered) {
+  const record = getPinHash()
+  if (isPinHashRecord(record)) {
+    try {
+      const candidate = await hashPin(entered, record.salt)
+      // Compare digests without short-circuiting on the first difference.
+      let diff = 0
+      for (let i = 0; i < record.hash.length; i++) diff |= record.hash.charCodeAt(i) ^ candidate.hash.charCodeAt(i)
+      return diff === 0
+    } catch {
+      return false
+    }
+  }
+  // Legacy plaintext still in memory (migration pending): accept it, then
+  // replace it with a hash so it is not kept readable.
+  if (legacyPin && entered === legacyPin) {
+    migrateLegacyPin()
+    return true
+  }
+  return false
+}
+
+async function migrateLegacyPin() {
+  if (!legacyPin) return
+  const pin = legacyPin
+  legacyPin = null
+  try {
+    const record = await hashPin(pin)
+    saveKey('pinHash', record)
+  } catch {
+    /* leave the in-memory copy; the next successful verify retries */
+    legacyPin = pin
+    return
+  }
+  try {
+    store().remove('pin')
+  } catch {
+    /* the hash is authoritative; a stale readable copy is best-effort */
+  }
+}
+
 /* Unlocked-in-this-window set: module scope, so it resets on every load. */
 const unlockedNow = new Set()
 
 /* Management actions (unlock all / change PIN) need a verified PIN in this
  * window session once a PIN exists. Module scope: every load. */
 let menuUnlocked = false
-const pinRequired = () => !!getPin() && !menuUnlocked
-
-/* ---------- vault (Python backend via ctx.rest) ---------------------------- */
-let vaultIndex = {} // {storedSessionId: {messages, bytes, vaultedAt}}
-let menuOpenSignal = 0 // palette can ask the chip to open its menu
-
-const hasBackend = () => typeof ctxRef?.rest === 'function'
-
-async function api(path, { method = 'GET', body, timeoutMs = 30000 } = {}) {
-  if (!hasBackend()) {
-    throw new Error('Chat Guard backend unavailable — enable the chat-guard plugin')
-  }
-  return ctxRef.rest(path, { method, body, timeoutMs })
-}
-
-async function refreshVaultIndex() {
-  if (!hasBackend()) return
-  try {
-    const st = await api('/status')
-    vaultIndex = st?.vaults ?? {}
-  } catch {
-    /* backend restarting, disabled, or gateway unreachable */
-  }
-}
+const pinRequired = () => hasPin() && !menuUnlocked
 
 /* ---------- lock / unlock -------------------------------------------------- */
 function lockCurrent() {
@@ -145,7 +207,7 @@ function lockCurrent() {
   haptic('tap')
   host.notify({
     kind: 'info',
-    message: getPin()
+    message: hasPin()
       ? 'Chat Guard: chat locked — it re-locks on every restart.'
       : 'Chat Guard: chat locked — open it to choose a PIN.',
   })
@@ -203,94 +265,13 @@ function toggleLockCurrent() {
   else lockCurrent()
 }
 
-/* ---------- vault actions -------------------------------------------------- */
-async function vaultStored(stored) {
-  if (stored in vaultIndex) {
-    host.notify({ kind: 'info', message: 'Chat Guard: this chat is already vaulted.' })
-    return
-  }
-  const pin = getPin()
-  if (!pin) {
-    host.notify({
-      kind: 'info',
-      message: 'Chat Guard: set a PIN first (🔒 menu) — the vault uses it as its password.',
-    })
-    return
-  }
-  if (host.state.busy.get()) {
-    host.notify({ kind: 'info', message: 'Chat Guard: wait for the current reply to finish.' })
-    return
-  }
-  try {
-    const res = await api('/vault', { method: 'POST', body: { sessionId: stored, password: pin } })
-    await refreshVaultIndex()
-    haptic('tap')
-    host.notify({
-      kind: 'info',
-      message: `Chat Guard: vaulted — ${res.messages} messages encrypted, plaintext scrubbed.`,
-    })
-  } catch (e) {
-    host.notify({ kind: 'error', message: `Chat Guard: vault failed — ${e?.message ?? e}` })
-  }
-}
-
-async function vaultCurrent() {
-  const stored = host.state.focusedStoredSessionId.get()
-  const sid = host.state.focusedSessionId.get()
-  if (!stored || !sid) {
-    host.notify({ kind: 'info', message: 'Chat Guard: no focused chat to vault.' })
-    return
-  }
-  await vaultStored(stored)
-}
-
-async function unvaultStored(stored) {
-  if (!(stored in vaultIndex)) {
-    host.notify({ kind: 'info', message: 'Chat Guard: this chat is not vaulted.' })
-    return
-  }
-  const pin = getPin()
-  if (!pin) {
-    host.notify({ kind: 'info', message: 'Chat Guard: no PIN set — cannot unvault.' })
-    return
-  }
-  if (!menuUnlocked) {
-    menuOpenSignal += 1
-    bump()
-    host.notify({
-      kind: 'info',
-      message: 'Chat Guard: verify your PIN in the 🔒 menu, then unvault again.',
-    })
-    return
-  }
-  try {
-    const res = await api('/unvault', { method: 'POST', body: { sessionId: stored, password: pin } })
-    await refreshVaultIndex()
-    haptic('tap')
-    host.notify({
-      kind: 'info',
-      message: `Chat Guard: vault restored — ${res.messages} messages back.`,
-    })
-  } catch (e) {
-    host.notify({ kind: 'error', message: `Chat Guard: unvault failed — ${e?.message ?? e}` })
-  }
-}
-
-async function unvaultCurrent() {
-  const stored = host.state.focusedStoredSessionId.get()
-  if (!stored) {
-    host.notify({ kind: 'info', message: 'Chat Guard: no focused chat to unvault.' })
-    return
-  }
-  await unvaultStored(stored)
-}
-
 /* ---------- UI: lock cover over the chat ---------------------------------- */
 function LockCover() {
   useGuardVersion()
   const chat = useChatOverlay(0) || {}
   const [pin, setPin] = useState('')
   const [error, setError] = useState('')
+  const submitting = useRef(false)
 
   if (!chat.sessionId) return null
   const storedNow = host.state.focusedStoredSessionId.get()
@@ -298,29 +279,39 @@ function LockCover() {
   if (!getLockedRuntime().includes(chat.sessionId) && !lockedByStored) return null
   if (unlockedNow.has(chat.sessionId) || (storedNow && unlockedNow.has(storedNow))) return null
 
-  const hasPin = !!getPin()
-  const submit = () => {
+  const pinSet = hasPin()
+  const submit = async () => {
     const entered = pin.trim()
-    if (!entered) return
-    const stored = storedNow
-    if (!hasPin) {
-      if (entered.length < 4) {
-        setError('PIN must be at least 4 characters.')
+    if (!entered || submitting.current) return
+    submitting.current = true
+    try {
+      const stored = storedNow
+      if (!pinSet) {
+        if (entered.length < 4) {
+          setError('PIN must be at least 4 characters.')
+          return
+        }
+        try {
+          await setPinHash(entered)
+        } catch {
+          setError('Could not store the PIN — try again.')
+          return
+        }
+        unlockedNow.add(chat.sessionId)
+        if (stored) unlockedNow.add(stored)
+        host.notify({ kind: 'info', message: 'Chat Guard: PIN set — chat unlocked for this session.' })
         return
       }
-      saveKey('pin', entered)
-      unlockedNow.add(chat.sessionId)
-      if (stored) unlockedNow.add(stored)
-      host.notify({ kind: 'info', message: 'Chat Guard: PIN set — chat unlocked for this session.' })
-      return
-    }
-    if (entered === getPin()) {
-      unlockedNow.add(chat.sessionId)
-      if (stored) unlockedNow.add(stored)
-      setError('')
-    } else {
-      setError('Wrong PIN.')
-      setPin('')
+      if (await verifyPin(entered)) {
+        unlockedNow.add(chat.sessionId)
+        if (stored) unlockedNow.add(stored)
+        setError('')
+      } else {
+        setError('Wrong PIN.')
+        setPin('')
+      }
+    } finally {
+      submitting.current = false
     }
   }
 
@@ -342,7 +333,7 @@ function LockCover() {
       jsx('div', { style: { fontSize: '22px', opacity: 0.75 }, children: '🔒' }),
       jsx('div', {
         style: { fontSize: '13px', color: 'var(--ui-text-secondary, inherit)', maxWidth: '320px', textAlign: 'center' },
-        children: hasPin
+        children: pinSet
           ? 'This chat is locked — enter your PIN'
           : 'This chat is locked — choose a PIN (at least 4 characters)',
       }),
@@ -369,7 +360,7 @@ function LockCover() {
           outline: 'none',
         },
       }),
-      jsx(Button, { onClick: submit, children: hasPin ? 'Unlock' : 'Set PIN' }),
+      jsx(Button, { onClick: submit, children: pinSet ? 'Unlock' : 'Set PIN' }),
       error
         ? jsx('div', { style: { fontSize: '12px', color: 'var(--destructive, #e57373)' }, children: error })
         : null,
@@ -420,10 +411,9 @@ function GuardMenu({ onClose, anchor }) {
     return ctxRef.addEventListener(document, 'keydown', onKey)
   }, [])
 
-  const hasPin = !!getPin()
+  const pinSet = hasPin()
   const verified = menuUnlocked
   const lockedN = getLockedRuntime().length
-  const vaultIds = Object.keys(vaultIndex)
   const surface = 'var(--background, var(--card, var(--ui-sidebar-surface-background)))'
   const inputStyle = {
     flex: 1,
@@ -436,10 +426,10 @@ function GuardMenu({ onClose, anchor }) {
     fontSize: '12px',
   }
 
-  const submitVerify = () => {
+  const submitVerify = async () => {
     const entered = verify.trim()
     if (!entered) return
-    if (!hasPin || entered === getPin()) {
+    if (!pinSet || (await verifyPin(entered))) {
       menuUnlocked = true
       setVerify('')
       setVerifyError('')
@@ -450,23 +440,28 @@ function GuardMenu({ onClose, anchor }) {
     }
   }
 
-  const submitPin = () => {
+  const submitPin = async () => {
     const p = pin.trim()
     if (p.length < 4) {
       host.notify({ kind: 'error', message: 'PIN must be at least 4 characters.' })
       return
     }
-    if (hasPin && !verified) {
+    if (pinSet && !verified) {
       // Changing the PIN is a management action: verify first (otherwise
       // anyone at the keyboard could set a new PIN and unlock everything).
       host.notify({ kind: 'info', message: 'Chat Guard: verify your current PIN first.' })
       return
     }
-    saveKey('pin', p)
+    try {
+      await setPinHash(p)
+    } catch {
+      host.notify({ kind: 'error', message: 'Chat Guard: could not store the PIN — try again.' })
+      return
+    }
     setPin('')
     host.notify({
       kind: 'info',
-      message: hasPin ? 'Chat Guard: PIN changed.' : 'Chat Guard: PIN set. Now lock a chat (⌘K → Lock current chat).',
+      message: pinSet ? 'Chat Guard: PIN changed.' : 'Chat Guard: PIN set. Now lock a chat (⌘K → Lock current chat).',
     })
   }
 
@@ -499,15 +494,15 @@ function GuardMenu({ onClose, anchor }) {
       jsxs('div', {
         style: { display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '11px', ...labelStyle },
         children: [
-          jsx('div', { children: hasPin ? 'PIN: set' : 'PIN: not set' }),
+          jsx('div', { children: pinSet ? 'PIN: set' : 'PIN: not set' }),
           jsx('div', {
-            children: [`${lockedN} locked · ${vaultIds.length} vaulted`],
+            children: [`${lockedN} locked`],
           }),
         ],
       }),
 
       /* ---- no PIN yet: set one ---- */
-      !hasPin
+      !pinSet
         ? jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, children: [
             jsx('div', { style: labelStyle, children: 'Set a PIN — required to protect locked chats.' }),
             jsxs('div', { style: rowStyle, children: [
@@ -528,7 +523,7 @@ function GuardMenu({ onClose, anchor }) {
         : null,
 
       /* ---- PIN set, not verified: verify to manage ---- */
-      hasPin && !verified
+      pinSet && !verified
         ? jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, children: [
             jsx('div', { style: labelStyle, children: 'Enter your PIN to manage locks.' }),
             jsxs('div', { style: rowStyle, children: [
@@ -555,7 +550,7 @@ function GuardMenu({ onClose, anchor }) {
         : null,
 
       /* ---- verified: management actions ---- */
-      hasPin && verified
+      pinSet && verified
         ? jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, children: [
             lockedN > 0
               ? jsxs('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }, children: [
@@ -581,21 +576,6 @@ function GuardMenu({ onClose, anchor }) {
             ] }),
           ] })
         : null,
-
-      /* ---- vault list (informational) ---- */
-      vaultIds.length
-        ? jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, children: [
-            jsx('div', { style: { ...labelStyle }, children: `${vaultIds.length} vaulted (encrypted at rest)` }),
-            ...vaultIds.map((id) =>
-              jsx('div', {
-                key: id,
-                style: { fontSize: '11px', wordBreak: 'break-all' },
-                children: `🔐 ${id.slice(0, 18)}… · ${vaultIndex[id]?.messages ?? '?'} msgs`,
-              }),
-            ),
-            jsx('div', { style: { fontSize: '11px', ...labelStyle }, children: 'Focus a vaulted chat and run “Unvault current chat”.' }),
-          ] })
-        : null,
     ],
   })
 }
@@ -606,18 +586,6 @@ function GuardChip() {
   const [anchor, setAnchor] = useState(null)
   const btnRef = useRef(null)
   const lockedN = getLockedRuntime().length
-  const vaultedN = Object.keys(vaultIndex).length
-  const seenSignal = useRef(menuOpenSignal)
-  // A palette command can ask the menu to open (e.g. to verify before unvault).
-  useEffect(() => {
-    if (seenSignal.current !== menuOpenSignal) {
-      seenSignal.current = menuOpenSignal
-      setOpen(true)
-      const r = btnRef.current?.getBoundingClientRect()
-      if (r) setAnchor(makeAnchor(r))
-    }
-  })
-  const total = lockedN + vaultedN
   return jsxs('div', {
     style: { position: 'relative', display: 'flex', alignItems: 'center' },
     children: [
@@ -629,7 +597,6 @@ function GuardChip() {
             if (r) setAnchor(makeAnchor(r))
           }
           setOpen((o) => !o)
-          refreshVaultIndex().then(bump)
           haptic('tap')
         },
         title: 'Chat Guard',
@@ -642,7 +609,7 @@ function GuardChip() {
           color: 'var(--ui-text-secondary, inherit)',
           cursor: 'pointer',
         },
-        children: total > 0 ? `🔒 ${total}` : '🔒',
+        children: lockedN > 0 ? `🔒 ${lockedN}` : '🔒',
       }),
       open ? jsx(GuardMenu, { onClose: () => setOpen(false), anchor }) : null,
     ],
@@ -682,16 +649,6 @@ export default {
         data: { id: 'chat-guard.unlock', label: 'Unlock current chat', keywords: ['chat', 'guard', 'unlock'], run: unlockCurrent },
       },
       {
-        id: 'vault',
-        area: PALETTE_AREA,
-        data: { id: 'chat-guard.vault', label: 'Vault current chat (encrypt & scrub)', keywords: ['chat', 'guard', 'vault', 'encrypt', 'secret'], run: vaultCurrent },
-      },
-      {
-        id: 'unvault',
-        area: PALETTE_AREA,
-        data: { id: 'chat-guard.unvault', label: 'Unvault current chat', keywords: ['chat', 'guard', 'unvault', 'decrypt', 'restore'], run: unvaultCurrent },
-      },
-      {
         id: 'self-test',
         area: PALETTE_AREA,
         data: {
@@ -701,7 +658,7 @@ export default {
           run: () => {
             host.notify({
               kind: 'info',
-              message: `Chat Guard self-test: backend ${hasBackend() ? 'online' : 'OFFLINE'}, ${Object.keys(vaultIndex).length} vault(s) indexed, storage ${memReady ? 'ready' : 'NOT initialized'}.`,
+              message: `Chat Guard self-test: ${getLockedRuntime().length} locked chat(s), storage ${memReady ? 'ready' : 'NOT initialized'}.`,
             })
           },
         },
@@ -731,16 +688,16 @@ export default {
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(() => {
         memReady = false
-        mem.pin = null
+        mem.pinHash = null
         mem.lockedRuntime = []
         mem.lockedStored = []
+        legacyPin = null
         unlockedNow.clear()
         menuUnlocked = false
-        vaultIndex = {}
       })
     }
 
-    // Warm the vault index in the background.
-    refreshVaultIndex().then(bump).catch(() => {})
+    // Migrate a plaintext PIN left by older versions to a salted hash.
+    if (legacyPin) migrateLegacyPin().catch(() => {})
   },
 }

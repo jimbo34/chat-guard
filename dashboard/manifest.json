@@ -1,8 +1,0 @@
-{
-  "name": "chat-guard",
-  "label": "Chat Guard",
-  "description": "Lock and encrypt sensitive chats",
-  "version": "0.4.1",
-  "tab": {"hidden": true},
-  "api": "plugin_api.py"
-}
