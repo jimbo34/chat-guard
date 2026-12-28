@@ -17,7 +17,7 @@
  *   (the lock glyph), the ⌘K palette, keybinds and the status bar. It does
  *   not read or restyle the app's DOM.
  *
- * Persistence: state (pinHash, lockedRuntime[], lockedStored[]) is written
+ * Persistence: state (pinHash, lockedRuntime[], lockedStored[], sessionMap) is written
  *   to ctx.storage, the SDK's plugin-scoped persistence (keys live under
  *   `hermes.plugin.chat-guard.`). The PIN itself is never stored — only a
  *   salted SHA-256 hash of it. An in-memory mirror is the authoritative
@@ -67,9 +67,9 @@ function useGuardVersion() {
  * is the authoritative state for the window session: every change updates
  * the mirror first, then ctx.storage. */
 const store = () => ctxRef.storage
-const PERSIST_KEYS = ['pinHash', 'lockedRuntime', 'lockedStored']
+const PERSIST_KEYS = ['pinHash', 'lockedRuntime', 'lockedStored', 'sessionMap']
 
-const mem = { pinHash: null, lockedRuntime: [], lockedStored: [] }
+const mem = { pinHash: null, lockedRuntime: [], lockedStored: [], sessionMap: {} }
 let memReady = false
 /* Plaintext PIN left by pre-hash versions, held in memory only until it
  * can be re-stored as a hash. Never written back to storage. */
@@ -84,6 +84,7 @@ function initMemFromStorage() {
   mem.pinHash = store().get('pinHash', null)
   mem.lockedRuntime = store().get('lockedRuntime', [])
   mem.lockedStored = store().get('lockedStored', [])
+  mem.sessionMap = store().get('sessionMap', {}) || {}
   memReady = true
   // Migrate a plaintext PIN stored by older versions: keep it in memory
   // only, and re-store it as a salted hash (see migrateLegacyPin).
@@ -188,6 +189,24 @@ const unlockedNow = new Set()
 let menuUnlocked = false
 const pinRequired = () => hasPin() && !menuUnlocked
 
+/* A chat counts as locked if either id form says so. Runtime ids can
+ * change across restart while the stored (durable) lock persists, so
+ * checking only lockedRuntime lets a saved lock be unlocked PIN-free
+ * after restart. */
+const isLocked = (sid, stored) =>
+  (sid && getLockedRuntime().includes(sid)) ||
+  (!!stored && getLockedStored().includes(stored))
+
+/* runtime id -> durable (stored) id, recorded whenever the focused
+ * session is known. Lets each pane decide from its OWN sessionId,
+ * instead of the globally focused chat — a locked pane beside a
+ * focused unlocked chat must stay covered. */
+const storedForRuntime = (sid) => (sid && mem.sessionMap[sid]) || null
+function recordSessionMap(sid, stored) {
+  if (!sid || !stored || mem.sessionMap[sid] === stored) return
+  saveKey('sessionMap', { ...mem.sessionMap, [sid]: stored })
+}
+
 /* ---------- lock / unlock -------------------------------------------------- */
 function lockCurrent() {
   const sid = host.state.focusedSessionId.get()
@@ -196,6 +215,7 @@ function lockCurrent() {
     host.notify({ kind: 'info', message: 'Chat Guard: no focused chat to lock.' })
     return
   }
+  recordSessionMap(sid, stored)
   const locked = new Set(getLockedRuntime())
   const lockedStored = new Set(getLockedStored())
   locked.add(sid)
@@ -220,7 +240,8 @@ function unlockCurrent() {
     host.notify({ kind: 'info', message: 'Chat Guard: no focused chat to unlock.' })
     return
   }
-  if (getLockedRuntime().includes(sid) && pinRequired()) {
+  recordSessionMap(sid, stored)
+  if (isLocked(sid, stored) && pinRequired()) {
     host.notify({
       kind: 'info',
       message: 'Chat Guard: enter your PIN on the chat cover to unlock it.',
@@ -260,8 +281,12 @@ function toggleLockCurrent() {
   }
   // Cover-unlock leaves the chat in lockedRuntime but adds it to unlockedNow;
   // without the unlockedNow check the toggle dead-ends on "enter your PIN on
-  // the cover" for a chat whose cover is already dismissed.
-  if (getLockedRuntime().includes(sid) && !unlockedNow.has(sid)) unlockCurrent()
+  // the cover" for a chat whose cover is already dismissed. A saved
+  // (stored) lock counts too: after restart the runtime id may be new.
+  const stored = host.state.focusedStoredSessionId.get()
+  const locked = isLocked(sid, stored)
+  const sessionUnlocked = unlockedNow.has(sid) || (!!stored && unlockedNow.has(stored))
+  if (locked && !sessionUnlocked) unlockCurrent()
   else lockCurrent()
 }
 
@@ -274,9 +299,18 @@ function LockCover() {
   const submitting = useRef(false)
 
   if (!chat.sessionId) return null
-  const storedNow = host.state.focusedStoredSessionId.get()
-  const lockedByStored = !!storedNow && getLockedStored().includes(storedNow)
-  if (!getLockedRuntime().includes(chat.sessionId) && !lockedByStored) return null
+  // Decide from THIS pane's own session, not the globally focused chat:
+  // when focus moves to an unlocked chat beside a locked pane, the
+  // focused stored id is the unlocked chat's and a focused-only check
+  // would uncover the locked pane. The durable id comes from the
+  // persisted runtime->stored map; the focused atoms are only used
+  // when this pane IS the focused one.
+  let storedNow = storedForRuntime(chat.sessionId)
+  if (!storedNow && host.state.focusedSessionId.get() === chat.sessionId) {
+    storedNow = host.state.focusedStoredSessionId.get()
+    recordSessionMap(chat.sessionId, storedNow)
+  }
+  if (!isLocked(chat.sessionId, storedNow)) return null
   if (unlockedNow.has(chat.sessionId) || (storedNow && unlockedNow.has(storedNow))) return null
 
   const pinSet = hasPin()
@@ -691,6 +725,7 @@ export default {
         mem.pinHash = null
         mem.lockedRuntime = []
         mem.lockedStored = []
+        mem.sessionMap = {}
         legacyPin = null
         unlockedNow.clear()
         menuUnlocked = false
